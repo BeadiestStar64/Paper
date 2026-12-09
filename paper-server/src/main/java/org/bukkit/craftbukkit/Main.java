@@ -23,6 +23,10 @@ public class Main {
 
     public static void main(String[] args) {
         if (System.getProperty("jdk.nio.maxCachedBufferSize") == null) System.setProperty("jdk.nio.maxCachedBufferSize", "262144"); // Paper - cap per-thread NIO cache size; https://www.evanjones.ca/java-bytebuffer-leak.html
+        // JDK 24 and later warn when JOML uses deprecated Unsafe memory access.
+        if (Runtime.version().feature() >= 24 && System.getProperty("joml.nounsafe") == null) {
+            System.setProperty("joml.nounsafe", "true");
+        }
         OptionParser parser = new OptionParser() {
             {
                 this.acceptsAll(asList("?", "help"), "Show the help");
