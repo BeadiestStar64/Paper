@@ -15,7 +15,10 @@ val annotationsVersion = "26.0.2"
 val adventureVersion = "4.26.1"
 val bungeeCordChatVersion = "1.21-R0.2-deprecated+build.21"
 val slf4jVersion = "2.0.16"
-val log4jVersion = "2.24.1"
+val log4jVersion = providers.gradleProperty("log4jVersion").get()
+val mavenVersion = "3.9.16"
+val mavenResolverVersion = "1.9.27"
+val asmVersion = providers.gradleProperty("asmVersion").get()
 
 val apiAndDocs: Configuration by configurations.creating {
     attributes {
@@ -42,9 +45,10 @@ abstract class MockitoAgentProvider : CommandLineArgumentProvider {
 
 dependencies {
     // api dependencies are listed transitively to API consumers
-    api("com.google.guava:guava:33.3.1-jre")
+    api("com.google.guava:guava:33.8.0-jre")
     api("com.google.code.gson:gson:2.11.0")
     api("org.yaml:snakeyaml:2.2")
+    implementation("org.apache.commons:commons-lang3:3.19.0")
     api("org.joml:joml:1.10.8") {
         isTransitive = false // https://github.com/JOML-CI/JOML/issues/352
     }
@@ -66,9 +70,15 @@ dependencies {
     apiAndDocs("net.kyori:adventure-text-serializer-plain")
     apiAndDocs("net.kyori:adventure-text-logger-slf4j")
 
-    api("org.apache.maven:maven-resolver-provider:3.9.6") // make API dependency for Paper Plugins
-    implementation("org.apache.maven.resolver:maven-resolver-connector-basic:1.9.18")
-    implementation("org.apache.maven.resolver:maven-resolver-transport-http:1.9.18")
+    api("org.apache.maven:maven-resolver-provider:$mavenVersion") // make API dependency for Paper Plugins
+    implementation("org.apache.maven.resolver:maven-resolver-connector-basic:$mavenResolverVersion")
+    implementation("org.apache.maven.resolver:maven-resolver-transport-http:$mavenResolverVersion")
+    implementation("org.ow2.asm:asm:$asmVersion") {
+        because("Update the ASM dependency inherited through Maven Resolver for CVE-2026-110260 and CVE-2026-112046")
+    }
+    runtimeOnly("commons-codec:commons-codec:1.23.0") {
+        because("Update the Maven Resolver HTTP transport's transitive dependency for CVE-2026-119078 and CVE-2026-124077")
+    }
 
     // Annotations - Slowly migrate to jspecify
     val annotations = "org.jetbrains:annotations:$annotationsVersion"
@@ -82,11 +92,10 @@ dependencies {
     api("org.jspecify:jspecify:1.0.0")
 
     // Test dependencies
-    testImplementation("org.apache.commons:commons-lang3:3.17.0")
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
     testImplementation("org.hamcrest:hamcrest:2.2")
     testImplementation("org.mockito:mockito-core:5.14.1")
-    testImplementation("org.ow2.asm:asm-tree:9.9.1")
+    testImplementation("org.ow2.asm:asm-tree:$asmVersion")
     mockitoAgent("org.mockito:mockito-core:5.14.1") { isTransitive = false } // configure mockito agent that is needed in newer java versions
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }

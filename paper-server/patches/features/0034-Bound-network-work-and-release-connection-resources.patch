@@ -1,0 +1,784 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <noreply@openai.com>
+Date: Wed, 9 Dec 2026 22:56:27 +0900
+Subject: [PATCH] Bound network work and release connection resources
+
+diff --git a/net/minecraft/network/CompressionDecoder.java b/net/minecraft/network/CompressionDecoder.java
+index 6ca9c656c63a55bb9f84d1b2f76f3eb34e5611df..126a9221f145057c9d5d5a60da58e7a329e2fa6f 100644
+--- a/net/minecraft/network/CompressionDecoder.java
++++ b/net/minecraft/network/CompressionDecoder.java
+@@ -36,36 +36,37 @@ public class CompressionDecoder extends ByteToMessageDecoder {
+         if (i == 0) {
+             out.add(in.readBytes(in.readableBytes()));
+         } else {
+-            if (this.validateDecompressed) {
+-                if (i < this.threshold) {
+-                    throw new DecoderException("Badly compressed packet - size of " + i + " is below server threshold of " + this.threshold);
+-                }
++            if (i < 0 || i > MAXIMUM_UNCOMPRESSED_LENGTH) {
++                throw new DecoderException("Badly compressed packet - declared size " + i + " is outside the allowed range");
++            }
++            if (this.validateDecompressed && i < this.threshold) {
++                throw new DecoderException("Badly compressed packet - size of " + i + " is below server threshold of " + this.threshold);
++            }
+ 
+-                if (i > 8388608) {
+-                    throw new DecoderException("Badly compressed packet - size of " + i + " is larger than protocol maximum of 8388608");
++            if (this.inflater != null) { // Paper - fall back to vanilla inflater
++                try {
++                    this.setupInflaterInput(in);
++                    out.add(this.inflate(ctx, i));
++                } finally {
++                    this.inflater.reset();
+                 }
++                return;
+             }
+-
+-            if (inflater != null) { // Paper - Use Velocity cipher; fallback to vanilla inflater
+-            this.setupInflaterInput(in);
+-            ByteBuf byteBuf = this.inflate(ctx, i);
+-            this.inflater.reset();
+-            out.add(byteBuf);
+-            return; // Paper - Use Velocity cipher
+-            } // Paper - use velocity compression
+ 
+             // Paper start - Use Velocity cipher
+             int claimedUncompressedSize = i; // OBFHELPER
+             ByteBuf compatibleIn = com.velocitypowered.natives.util.MoreByteBufUtils.ensureCompatible(ctx.alloc(), this.compressor, in);
+-            ByteBuf uncompressed = com.velocitypowered.natives.util.MoreByteBufUtils.preferredBuffer(ctx.alloc(), this.compressor, claimedUncompressedSize);
++            ByteBuf uncompressed = null;
+             try {
++                uncompressed = com.velocitypowered.natives.util.MoreByteBufUtils.preferredBuffer(ctx.alloc(), this.compressor, claimedUncompressedSize);
+                 this.compressor.inflate(compatibleIn, uncompressed, claimedUncompressedSize);
++                in.skipBytes(in.readableBytes());
+                 out.add(uncompressed);
+-                in.clear();
+-            } catch (Exception e) {
+-                uncompressed.release();
+-                throw e;
++                uncompressed = null; // Ownership transferred to the next handler.
+             } finally {
++                if (uncompressed != null) {
++                    uncompressed.release();
++                }
+                 compatibleIn.release();
+             }
+             // Paper end - Use Velocity cipher
+@@ -77,6 +78,8 @@ public class CompressionDecoder extends ByteToMessageDecoder {
+     public void handlerRemoved0(ChannelHandlerContext ctx) {
+         if (this.compressor != null) {
+             this.compressor.close();
++        } else {
++            this.inflater.end();
+         }
+     }
+     // Paper end - Use Velocity cipher
+@@ -98,20 +101,22 @@ public class CompressionDecoder extends ByteToMessageDecoder {
+     private ByteBuf inflate(ChannelHandlerContext ctx, int size) throws DataFormatException {
+         ByteBuf byteBuf = ctx.alloc().directBuffer(size);
+ 
++        boolean success = false;
+         try {
+             ByteBuffer byteBuffer = byteBuf.internalNioBuffer(0, size);
+             int position = byteBuffer.position();
+             this.inflater.inflate(byteBuffer);
+             int i = byteBuffer.position() - position;
+             if (i != size) {
+-                throw new DecoderException("Badly compressed packet - actual length of uncompressed payload " + i + " is does not match declared size " + size);
+-            } else {
+-                byteBuf.writerIndex(byteBuf.writerIndex() + i);
+-                return byteBuf;
++                throw new DecoderException("Badly compressed packet - actual length of uncompressed payload " + i + " does not match declared size " + size);
++            }
++            byteBuf.writerIndex(byteBuf.writerIndex() + i);
++            success = true;
++            return byteBuf;
++        } finally {
++            if (!success) {
++                byteBuf.release();
+             }
+-        } catch (Exception var7) {
+-            byteBuf.release();
+-            throw var7;
+         }
+     }
+ 
+@@ -119,6 +124,7 @@ public class CompressionDecoder extends ByteToMessageDecoder {
+     public void setThreshold(com.velocitypowered.natives.compression.VelocityCompressor compressor, int threshold, boolean validateDecompressed) {
+         if (this.compressor == null && compressor != null) { // Only re-configure once. Re-reconfiguring would require closing the native compressor.
+             this.compressor = compressor;
++            this.inflater.end();
+             this.inflater = null;
+         }
+         // Paper end - Use Velocity cipher
+diff --git a/net/minecraft/network/CompressionEncoder.java b/net/minecraft/network/CompressionEncoder.java
+index c96d968b16060277d1f73187d39bd20520eb728b..f074c68ef73df5b9489bb8b207c2a7a1fda4e9b8 100644
+--- a/net/minecraft/network/CompressionEncoder.java
++++ b/net/minecraft/network/CompressionEncoder.java
+@@ -43,15 +43,16 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+                 byte[] bytes = new byte[i];
+                 encodingByteBuf.readBytes(bytes);
+                 VarInt.write(byteBuf, bytes.length);
+-                this.deflater.setInput(bytes, 0, i);
+-                this.deflater.finish();
+-
+-                while (!this.deflater.finished()) {
+-                    int i1 = this.deflater.deflate(this.encodeBuf);
+-                    byteBuf.writeBytes(this.encodeBuf, 0, i1);
++                try {
++                    this.deflater.setInput(bytes, 0, i);
++                    this.deflater.finish();
++                    while (!this.deflater.finished()) {
++                        int i1 = this.deflater.deflate(this.encodeBuf);
++                        byteBuf.writeBytes(this.encodeBuf, 0, i1);
++                    }
++                } finally {
++                    this.deflater.reset();
+                 }
+-
+-                this.deflater.reset();
+                     // Paper start - Use Velocity cipher
+                     return;
+                 }
+@@ -98,6 +99,8 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+     public void handlerRemoved(ChannelHandlerContext ctx) {
+         if (this.compressor != null) {
+             this.compressor.close();
++        } else {
++            this.deflater.end();
+         }
+     }
+     // Paper end - Use Velocity cipher
+diff --git a/net/minecraft/server/jsonrpc/Connection.java b/net/minecraft/server/jsonrpc/Connection.java
+index c546f26b3beb0e572d1b4db59ef4cff2e1184645..a91b88e614c45157e58002112495ca1d3a0abb29 100644
+--- a/net/minecraft/server/jsonrpc/Connection.java
++++ b/net/minecraft/server/jsonrpc/Connection.java
+@@ -10,7 +10,9 @@ import com.mojang.logging.LogUtils;
+ import io.netty.channel.Channel;
+ import io.netty.channel.ChannelHandlerContext;
+ import io.netty.channel.SimpleChannelInboundHandler;
++import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
+ import io.netty.handler.timeout.ReadTimeoutException;
++import io.netty.util.concurrent.ScheduledFuture;
+ import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+ import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
+ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+@@ -47,6 +49,7 @@ public class Connection extends SimpleChannelInboundHandler<JsonElement> {
+     private final MinecraftApi minecraftApi;
+     private final AtomicInteger transactionId = new AtomicInteger();
+     private final Int2ObjectMap<PendingRpcRequest<?>> pendingRequests = Int2ObjectMaps.synchronize(new Int2ObjectOpenHashMap<>());
++    private @Nullable ScheduledFuture<?> handshakeDeadline;
+ 
+     public Connection(Channel channel, ManagementServer managementServer, MinecraftApi minecraftApi, JsonRpcLogger jsonRpcLogger) {
+         this.clientInfo = ClientInfo.of(CONNECTION_ID_COUNTER.incrementAndGet());
+@@ -78,25 +81,44 @@ public class Connection extends SimpleChannelInboundHandler<JsonElement> {
+ 
+     @Override
+     public void channelActive(ChannelHandlerContext ctx) throws Exception {
+-        this.jsonRpcLogger.log(this.clientInfo, "Management connection opened for {}", this.channel.remoteAddress());
++        this.handshakeDeadline = ctx.executor().schedule(() -> {
++            ctx.close();
++        }, 30L, TimeUnit.SECONDS);
+         super.channelActive(ctx);
+-        this.managementServer.onConnected(this);
++    }
++
++    @Override
++    public void userEventTriggered(ChannelHandlerContext ctx, Object event) throws Exception {
++        if (event instanceof WebSocketServerProtocolHandler.HandshakeComplete) {
++            this.cancelHandshakeDeadline();
++            this.jsonRpcLogger.log(this.clientInfo, "Management connection opened for {}", this.channel.remoteAddress());
++            this.managementServer.onConnected(this);
++        }
++        super.userEventTriggered(ctx, event);
+     }
+ 
+     @Override
+     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
++        this.cancelHandshakeDeadline();
+         this.jsonRpcLogger.log(this.clientInfo, "Management connection closed for {}", this.channel.remoteAddress());
+         super.channelInactive(ctx);
+         this.managementServer.onDisconnected(this);
+     }
+ 
++    private void cancelHandshakeDeadline() {
++        if (this.handshakeDeadline != null) {
++            this.handshakeDeadline.cancel(false);
++            this.handshakeDeadline = null;
++        }
++    }
++
+     @Override
+     public void exceptionCaught(ChannelHandlerContext ctx, Throwable exception) throws Exception {
+         if (exception.getCause() instanceof JsonParseException) {
+             this.channel.writeAndFlush(JsonRPCErrors.PARSE_ERROR.createWithUnknownId(exception.getMessage()));
+         } else {
+             super.exceptionCaught(ctx, exception);
+-            this.channel.close().awaitUninterruptibly();
++            ctx.close();
+         }
+     }
+ 
+diff --git a/net/minecraft/server/jsonrpc/ManagementServer.java b/net/minecraft/server/jsonrpc/ManagementServer.java
+index 4b7c074e3ce7873d242725e3522a30cad404666f..dec32cb2ebad788a7a3a78befa29952357a279a0 100644
+--- a/net/minecraft/server/jsonrpc/ManagementServer.java
++++ b/net/minecraft/server/jsonrpc/ManagementServer.java
+@@ -21,6 +21,7 @@ import io.netty.handler.logging.LoggingHandler;
+ import io.netty.handler.ssl.SslContext;
+ import java.net.InetSocketAddress;
+ import java.util.Set;
++import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.function.Consumer;
+ import net.minecraft.server.jsonrpc.internalapi.MinecraftApi;
+ import net.minecraft.server.jsonrpc.security.AuthenticationHandler;
+@@ -31,11 +32,13 @@ import org.slf4j.Logger;
+ 
+ public class ManagementServer {
+     private static final Logger LOGGER = LogUtils.getLogger();
++    private static final int MAX_CLIENTS = 64;
+     private final HostAndPort hostAndPort;
+     final AuthenticationHandler authenticationHandler;
+     private @Nullable Channel serverChannel;
+     private final NioEventLoopGroup nioEventLoopGroup;
+     private final Set<Connection> connections = Sets.newIdentityHashSet();
++    private final AtomicInteger openChannels = new AtomicInteger();
+ 
+     public ManagementServer(HostAndPort hostAndPort, AuthenticationHandler authenticationHandler) {
+         this.hostAndPort = hostAndPort;
+@@ -78,6 +81,12 @@ public class ManagementServer {
+                 new ChannelInitializer<Channel>() {
+                     @Override
+                     protected void initChannel(Channel channel) {
++                        if (ManagementServer.this.openChannels.incrementAndGet() > MAX_CLIENTS) {
++                            ManagementServer.this.openChannels.decrementAndGet();
++                            channel.close();
++                            return;
++                        }
++                        channel.closeFuture().addListener(future -> ManagementServer.this.openChannels.decrementAndGet());
+                         try {
+                             channel.config().setOption(ChannelOption.TCP_NODELAY, true);
+                         } catch (ChannelException var3) {
+diff --git a/net/minecraft/server/jsonrpc/security/AuthenticationHandler.java b/net/minecraft/server/jsonrpc/security/AuthenticationHandler.java
+index 505c2fa6c8acf91341edc3469cd795b94380df10..9504b136896bb9f8b9792eaf41009f3ef6b48de1 100644
+--- a/net/minecraft/server/jsonrpc/security/AuthenticationHandler.java
++++ b/net/minecraft/server/jsonrpc/security/AuthenticationHandler.java
+@@ -14,6 +14,7 @@ import io.netty.handler.codec.http.HttpResponse;
+ import io.netty.handler.codec.http.HttpResponseStatus;
+ import io.netty.handler.codec.http.HttpVersion;
+ import io.netty.util.AttributeKey;
++import io.netty.util.ReferenceCountUtil;
+ import java.net.InetSocketAddress;
+ import java.nio.charset.StandardCharsets;
+ import java.security.MessageDigest;
+@@ -45,6 +46,7 @@ public class AuthenticationHandler extends ChannelDuplexHandler {
+             if (!securityCheckResult.isAllowed()) {
+                 this.LOGGER.debug("Authentication rejected for connection with ip {}: {}", clientIp, securityCheckResult.getReason());
+                 ctx.channel().attr(AUTHENTICATED_KEY).set(false);
++                ReferenceCountUtil.release(msg);
+                 this.sendUnauthorizedResponse(ctx, securityCheckResult.getReason());
+                 return;
+             }
+@@ -60,6 +62,7 @@ public class AuthenticationHandler extends ChannelDuplexHandler {
+             super.channelRead(ctx, msg);
+         } else {
+             this.LOGGER.debug("Dropping unauthenticated connection with ip {}", clientIp);
++            ReferenceCountUtil.release(msg);
+             ctx.close();
+         }
+     }
+@@ -124,8 +127,7 @@ public class AuthenticationHandler extends ChannelDuplexHandler {
+     }
+ 
+     private String getClientIp(ChannelHandlerContext ctx) {
+-        InetSocketAddress inetSocketAddress = (InetSocketAddress)ctx.channel().remoteAddress();
+-        return inetSocketAddress.getAddress().getHostAddress();
++        return ctx.channel().remoteAddress() instanceof InetSocketAddress address ? address.getHostString() : "unknown";
+     }
+ 
+     private void sendUnauthorizedResponse(ChannelHandlerContext ctx, String message) {
+diff --git a/net/minecraft/server/network/ServerConnectionListener.java b/net/minecraft/server/network/ServerConnectionListener.java
+index 33e1cdb00d648c992af03a976899253141314b27..227eb2b83ebb4b25aac12f31292c499a30a75102 100644
+--- a/net/minecraft/server/network/ServerConnectionListener.java
++++ b/net/minecraft/server/network/ServerConnectionListener.java
+@@ -111,7 +111,10 @@ public class ServerConnectionListener {
+                                             @Override
+                                             public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+                                                 if (msg instanceof io.netty.handler.codec.haproxy.HAProxyMessage message) {
+-                                                    if (message.command() == io.netty.handler.codec.haproxy.HAProxyCommand.PROXY) {
++                                                    try {
++                                                        if (message.command() != io.netty.handler.codec.haproxy.HAProxyCommand.PROXY || message.sourceAddress() == null) {
++                                                            return;
++                                                        }
+                                                         String realaddress = message.sourceAddress();
+                                                         int realport = message.sourcePort();
+ 
+@@ -125,6 +128,8 @@ public class ServerConnectionListener {
+ 
+                                                         connection.haProxyAddress = new java.net.InetSocketAddress(proxyAddress, proxyPort);
+                                                         // Paper end - Add API to get player's proxy address
++                                                    } finally {
++                                                        message.release();
+                                                     }
+                                                 } else {
+                                                     super.channelRead(ctx, msg);
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index e158d614abed8d16e80192c0c9abd8537c92b9dc..376217d32a3215611a699878f63217dc600042cc 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -826,6 +826,8 @@ public class ServerGamePacketListenerImpl
+     // Paper start - AsyncTabCompleteEvent
+     private static final java.util.concurrent.ExecutorService TAB_COMPLETE_EXECUTOR = java.util.concurrent.Executors.newFixedThreadPool(4,
+         new com.google.common.util.concurrent.ThreadFactoryBuilder().setDaemon(true).setNameFormat("Async Tab Complete Thread - #%d").setUncaughtExceptionHandler(new net.minecraft.DefaultUncaughtExceptionHandlerWithName(MinecraftServer.LOGGER)).build());
++    // Apply one budget across the executor and the handoff to the server thread.
++    private static final java.util.concurrent.Semaphore TAB_COMPLETE_SLOTS = new java.util.concurrent.Semaphore(256);
+     // Paper end - AsyncTabCompleteEvent
+ 
+     @Override
+@@ -850,10 +852,28 @@ public class ServerGamePacketListenerImpl
+         }
+         // Paper end
+         // Paper start - AsyncTabCompleteEvent
+-        TAB_COMPLETE_EXECUTOR.execute(() -> this.handleCustomCommandSuggestions0(packet));
++        if (!TAB_COMPLETE_SLOTS.tryAcquire()) {
++            return;
++        }
++        try {
++            TAB_COMPLETE_EXECUTOR.execute(() -> {
++                boolean scheduledOnMain = false;
++                try {
++                    if (this.isAcceptingMessages()) {
++                        scheduledOnMain = this.handleCustomCommandSuggestions0(packet);
++                    }
++                } finally {
++                    if (!scheduledOnMain) {
++                        TAB_COMPLETE_SLOTS.release();
++                    }
++                }
++            });
++        } catch (java.util.concurrent.RejectedExecutionException ignored) {
++            TAB_COMPLETE_SLOTS.release();
++        }
+     }
+ 
+-    private void handleCustomCommandSuggestions0(final ServerboundCommandSuggestionPacket packet) {
++    private boolean handleCustomCommandSuggestions0(final ServerboundCommandSuggestionPacket packet) {
+         // Paper end - AsyncTabCompleteEvent
+         StringReader stringReader = new StringReader(packet.getCommand());
+         if (stringReader.canRead() && stringReader.peek() == '/') {
+@@ -867,11 +887,20 @@ public class ServerGamePacketListenerImpl
+         // If the event isn't handled, we can assume that we have no completions, and so we'll ask the server
+         if (!event.isHandled()) {
+             if (event.isCancelled()) {
+-                return;
++                return false;
+             }
+ 
+             // This needs to be on main
+-            this.server.scheduleOnMain(() -> this.sendServerSuggestions(packet, stringReader));
++            this.server.scheduleOnMain(() -> {
++                try {
++                    if (this.isAcceptingMessages()) {
++                        this.sendServerSuggestions(packet, stringReader);
++                    }
++                } finally {
++                    TAB_COMPLETE_SLOTS.release();
++                }
++            });
++            return true;
+         } else if (!completions.isEmpty()) {
+             final com.mojang.brigadier.suggestion.SuggestionsBuilder builder0 = new com.mojang.brigadier.suggestion.SuggestionsBuilder(packet.getCommand(), stringReader.getTotalLength());
+             final com.mojang.brigadier.suggestion.SuggestionsBuilder builder = builder0.createOffset(builder0.getInput().lastIndexOf(' ') + 1);
+@@ -892,6 +921,7 @@ public class ServerGamePacketListenerImpl
+             }
+             // Paper end - Brigadier API
+         }
++        return false;
+     }
+     // Paper start - brig API
+     private static Suggestions limitTo(final Suggestions suggestions, final int size) {
+diff --git a/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java b/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
+index c180ee8e811bebdcbe542ddd1cb059c1a0ae2335..a176f7bbc463364e3bf7aa2553772a77bdcc1d86 100644
+--- a/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
+@@ -20,7 +20,8 @@ public class ServerHandshakePacketListenerImpl implements ServerHandshakePacketL
+     static final java.util.regex.Pattern PROP_PATTERN = java.util.regex.Pattern.compile("\\w{0,16}");
+     // Spigot end
+     // Paper start - Connection throttle
+-    private static final java.util.Map<java.net.InetAddress, Long> throttleTracker = new java.util.HashMap<>();
++    private static final int MAX_THROTTLE_ENTRIES = 16_384;
++    private static final java.util.LinkedHashMap<java.net.InetAddress, Long> throttleTracker = new java.util.LinkedHashMap<>(16, 0.75F, true);
+     private static int throttleCounter = 0;
+     // Paper end - Connection throttle
+     private static final boolean BYPASS_HOSTCHECK = Boolean.getBoolean("Paper.bypassHostCheck"); // Paper
+@@ -72,34 +73,31 @@ public class ServerHandshakePacketListenerImpl implements ServerHandshakePacketL
+     private void beginLogin(ClientIntentionPacket packet, boolean transferred) {
+         this.connection.setupOutboundProtocol(LoginProtocols.CLIENTBOUND);
+         // Paper start - Connection throttle
+-        try {
+-            final long connectionThrottle = this.server.server.getConnectionThrottle();
+-            final boolean isUnixDomainSocket = this.connection.channel.localAddress() instanceof io.netty.channel.unix.DomainSocketAddress; // Paper - Unix domain socket support; the connection throttle is useless when you have a Unix domain socket
+-            if (connectionThrottle > 0 && !isUnixDomainSocket && this.connection.getRemoteAddress() instanceof java.net.InetSocketAddress socketAddress && !socketAddress.isUnresolved() && !socketAddress.getAddress().isLoopbackAddress()) {
+-                long currentTime = System.currentTimeMillis();
+-                java.net.InetAddress address = socketAddress.getAddress();
+-
+-                synchronized (ServerHandshakePacketListenerImpl.throttleTracker) {
+-                    if (ServerHandshakePacketListenerImpl.throttleTracker.containsKey(address) && currentTime - ServerHandshakePacketListenerImpl.throttleTracker.get(address) < connectionThrottle) {
+-                        ServerHandshakePacketListenerImpl.throttleTracker.put(address, currentTime);
+-                        Component chatmessage = io.papermc.paper.adventure.PaperAdventure.asVanilla(io.papermc.paper.configuration.GlobalConfiguration.get().messages.kick.connectionThrottle);
+-                        this.connection.send(new ClientboundLoginDisconnectPacket(chatmessage));
+-                        this.connection.disconnect(chatmessage);
+-                        return;
+-                    }
+-
+-                    ServerHandshakePacketListenerImpl.throttleTracker.put(address, currentTime);
+-                    ServerHandshakePacketListenerImpl.throttleCounter++;
+-                    if (ServerHandshakePacketListenerImpl.throttleCounter > 200) {
+-                        ServerHandshakePacketListenerImpl.throttleCounter = 0;
+-
+-                        // Cleanup stale entries
+-                        ServerHandshakePacketListenerImpl.throttleTracker.values().removeIf(time -> time > connectionThrottle);
++        final long connectionThrottle = this.server.server.getConnectionThrottle();
++        final boolean isUnixDomainSocket = this.connection.channel.localAddress() instanceof io.netty.channel.unix.DomainSocketAddress;
++        if (connectionThrottle > 0 && !isUnixDomainSocket && this.connection.getRemoteAddress() instanceof java.net.InetSocketAddress socketAddress && !socketAddress.isUnresolved() && !socketAddress.getAddress().isLoopbackAddress()) {
++            final boolean throttled;
++            synchronized (throttleTracker) {
++                long now = net.minecraft.util.Util.getMillis();
++                Long previous = throttleTracker.put(socketAddress.getAddress(), now);
++                throttled = previous != null && now - previous < connectionThrottle;
++                if (throttleTracker.size() > MAX_THROTTLE_ENTRIES) {
++                    throttleTracker.pollFirstEntry();
++                }
++                if (++throttleCounter > 200) {
++                    throttleCounter = 0;
++                    var timestamps = throttleTracker.values().iterator();
++                    while (timestamps.hasNext() && now - timestamps.next() >= connectionThrottle) {
++                        timestamps.remove();
+                     }
+                 }
+             }
+-        } catch (Throwable t) {
+-            org.apache.logging.log4j.LogManager.getLogger().debug("Failed to check connection throttle", t);
++            if (throttled) {
++                Component message = io.papermc.paper.adventure.PaperAdventure.asVanilla(io.papermc.paper.configuration.GlobalConfiguration.get().messages.kick.connectionThrottle);
++                this.connection.send(new ClientboundLoginDisconnectPacket(message));
++                this.connection.disconnect(message);
++                return;
++            }
+         }
+         // Paper end - Connection throttle
+         if (packet.protocolVersion() != SharedConstants.getCurrentVersion().protocolVersion()) {
+diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+index 51a29ab542136e67741be10bbc5c6377715a207c..b17732eced60fb1ff814c25b96c44a2bb33bd845 100644
+--- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+@@ -11,6 +11,10 @@ import java.net.InetSocketAddress;
+ import java.net.SocketAddress;
+ import java.security.PrivateKey;
+ import java.util.Objects;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import javax.crypto.Cipher;
+ import javax.crypto.SecretKey;
+@@ -55,7 +59,14 @@ import org.bukkit.event.player.PlayerPreLoginEvent;
+ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener, TickablePacketListener {
+     private static final AtomicInteger UNIQUE_THREAD_ID = new AtomicInteger(0);
+     static final Logger LOGGER = LogUtils.getLogger();
+-    private static final java.util.concurrent.ExecutorService authenticatorPool = java.util.concurrent.Executors.newCachedThreadPool(new com.google.common.util.concurrent.ThreadFactoryBuilder().setNameFormat("User Authenticator #%d").setUncaughtExceptionHandler(new DefaultUncaughtExceptionHandler(LOGGER)).build()); // Paper - Cache authenticator threads
++    private static final int AUTHENTICATOR_THREADS = 32;
++    private static final ThreadPoolExecutor AUTHENTICATOR_POOL = new ThreadPoolExecutor(
++        AUTHENTICATOR_THREADS, AUTHENTICATOR_THREADS, 60L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(256),
++        new com.google.common.util.concurrent.ThreadFactoryBuilder().setNameFormat("User Authenticator #%d").setUncaughtExceptionHandler(new DefaultUncaughtExceptionHandler(LOGGER)).build()
++    );
++    static {
++        AUTHENTICATOR_POOL.allowCoreThreadTimeOut(true);
++    }
+     private static final int MAX_TICKS_BEFORE_LOGIN = 600;
+     private final byte[] challenge;
+     final MinecraftServer server;
+@@ -72,6 +83,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+     public java.util.@Nullable UUID requestedUuid; // Paper
+     private final io.papermc.paper.connection.PaperPlayerLoginConnection paperLoginConnection; // Paper - Config API
+     private volatile boolean disconnecting = false; // Paper - Fix disconnect still ticking login
++    private volatile @Nullable Runnable queuedAuthentication;
+ 
+     public ServerLoginPacketListenerImpl(MinecraftServer server, Connection connection, boolean transferred) {
+         this.server = server;
+@@ -141,6 +153,11 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+ 
+     @Override
+     public void onDisconnect(DisconnectionDetails details) {
++        Runnable queued = this.queuedAuthentication;
++        if (queued != null) {
++            this.queuedAuthentication = null;
++            AUTHENTICATOR_POOL.remove(queued);
++        }
+         LOGGER.info("{} lost connection: {}", this.getUserName(), details.reason().getString());
+     }
+ 
+@@ -171,7 +188,8 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+             } else {
+                 // Paper start - Add Velocity IP Forwarding Support
+                 if (io.papermc.paper.configuration.GlobalConfiguration.get().proxies.velocity.enabled) {
+-                    this.velocityLoginMessageId = java.util.concurrent.ThreadLocalRandom.current().nextInt();
++                    this.state = State.NEGOTIATING;
++                    this.velocityLoginMessageId = java.util.concurrent.ThreadLocalRandom.current().nextInt(Integer.MAX_VALUE);
+                     net.minecraft.network.FriendlyByteBuf buf = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+                     buf.writeByte(com.destroystokyo.paper.proxy.VelocityProxy.MAX_SUPPORTED_FORWARDING_VERSION);
+                     net.minecraft.network.protocol.login.ClientboundCustomQueryPacket packet1 = new net.minecraft.network.protocol.login.ClientboundCustomQueryPacket(this.velocityLoginMessageId, new net.minecraft.network.protocol.login.ClientboundCustomQueryPacket.PlayerInfoChannelPayload(com.destroystokyo.paper.proxy.VelocityProxy.PLAYER_INFO_CHANNEL, buf));
+@@ -180,8 +198,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+                 }
+                 // Paper end - Add Velocity IP Forwarding Support
+                 // CraftBukkit start
+-                // Paper start - Cache authenticator threads
+-                authenticatorPool.execute(() -> {
++                this.submitAuthentication(() -> {
+                     try {
+                         GameProfile gameprofile = ServerLoginPacketListenerImpl.this.createOfflineProfile(ServerLoginPacketListenerImpl.this.requestedUsername); // Spigot
+ 
+@@ -193,17 +210,36 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+                         ServerLoginPacketListenerImpl.this.server.server.getLogger().log(java.util.logging.Level.WARNING, "Exception verifying " + ServerLoginPacketListenerImpl.this.requestedUsername, ex);
+                     }
+                 });
+-                // Paper end - Cache authenticator threads
+                 // CraftBukkit end
+             }
+         }
+     }
+ 
+     void startClientVerification(GameProfile authenticatedProfile) {
++        if (this.disconnecting || !this.connection.isConnected()) {
++            return;
++        }
+         this.authenticatedProfile = authenticatedProfile;
+         this.state = ServerLoginPacketListenerImpl.State.VERIFYING;
+     }
+ 
++    private void submitAuthentication(Runnable authentication) {
++        this.state = State.AUTHENTICATING;
++        Runnable queued = () -> {
++            this.queuedAuthentication = null;
++            if (!this.disconnecting && this.connection.isConnected()) {
++                authentication.run();
++            }
++        };
++        this.queuedAuthentication = queued;
++        try {
++            AUTHENTICATOR_POOL.execute(queued);
++        } catch (RejectedExecutionException ignored) {
++            this.queuedAuthentication = null;
++            this.disconnect(Component.translatable("multiplayer.disconnect.server_full"));
++        }
++    }
++
+     private void verifyLoginAndFinishConnectionSetup(GameProfile profile) {
+         PlayerList playerList = this.server.getPlayerList();
+         Component component = org.bukkit.craftbukkit.event.CraftEventFactory.handleLoginResult(playerList.canPlayerLogin(this.connection.getRemoteAddress(), new NameAndId(profile)), this.paperLoginConnection, this.connection, profile, this.server, true); // Paper
+@@ -252,8 +288,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+             throw new IllegalStateException("Protocol error", var7);
+         }
+ 
+-        // Paper start - Cache authenticator threads
+-        authenticatorPool.execute(new Runnable() {
++        this.submitAuthentication(new Runnable() {
+             @Override
+             public void run() {
+                 String string1 = Objects.requireNonNull(ServerLoginPacketListenerImpl.this.requestedUsername, "Player name not initialized");
+@@ -304,7 +339,6 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+                     : null;
+             }
+         });
+-        // Paper end - Cache authenticator threads
+     }
+ 
+     // CraftBukkit start
+@@ -371,7 +405,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+         }
+     }
+     private void handleCustomQueryPacket0(ServerboundCustomQueryAnswerPacket packet) {
+-        if (io.papermc.paper.configuration.GlobalConfiguration.get().proxies.velocity.enabled && packet.transactionId() == this.velocityLoginMessageId) {
++        if (this.state == State.NEGOTIATING && io.papermc.paper.configuration.GlobalConfiguration.get().proxies.velocity.enabled && packet.transactionId() == this.velocityLoginMessageId) {
+             ServerboundCustomQueryAnswerPacket.QueryAnswerPayload payload = (ServerboundCustomQueryAnswerPacket.QueryAnswerPayload)packet.payload();
+             if (payload == null) {
+                 this.disconnect("This server requires you to connect with Velocity.");
+@@ -396,19 +430,19 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+             }
+             this.connection.address = new java.net.InetSocketAddress(com.destroystokyo.paper.proxy.VelocityProxy.readAddress(buf), port);
+ 
+-            this.authenticatedProfile = com.destroystokyo.paper.proxy.VelocityProxy.createProfile(buf);
++            final GameProfile forwardedProfile = com.destroystokyo.paper.proxy.VelocityProxy.createProfile(buf);
+ 
+             //TODO Update handling for lazy sessions, might not even have to do anything?
+ 
+             // Proceed with login
+-            authenticatorPool.execute(() -> {
++            this.submitAuthentication(() -> {
+                 try {
+-                    final GameProfile gameprofile = this.callPlayerPreLoginEvents(this.authenticatedProfile);
++                    final GameProfile gameprofile = this.callPlayerPreLoginEvents(forwardedProfile);
+                     ServerLoginPacketListenerImpl.LOGGER.info("UUID of player {} is {}", gameprofile.name(), gameprofile.id());
+                     ServerLoginPacketListenerImpl.this.startClientVerification(gameprofile);
+                 } catch (Exception ex) {
+                     disconnect("Failed to verify username!");
+-                    server.server.getLogger().log(java.util.logging.Level.WARNING, "Exception verifying " + this.authenticatedProfile.name(), ex);
++                    server.server.getLogger().log(java.util.logging.Level.WARNING, "Exception verifying " + forwardedProfile.name(), ex);
+                 }
+             });
+             return;
+diff --git a/net/minecraft/server/rcon/thread/RconClient.java b/net/minecraft/server/rcon/thread/RconClient.java
+index 7bfd3e8c3763ef58d86c179cbc9d6768a8c878f6..3f2e01b46c343666ea7543f9a6e58b77a7a8b0f6 100644
+--- a/net/minecraft/server/rcon/thread/RconClient.java
++++ b/net/minecraft/server/rcon/thread/RconClient.java
+@@ -7,9 +7,11 @@ import java.io.DataOutputStream;
+ import java.io.IOException;
+ import java.net.Socket;
+ import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
+ import java.util.Locale;
+ import net.minecraft.server.ServerInterface;
+ import net.minecraft.server.rcon.PktUtils;
++import net.minecraft.util.Util;
+ import org.slf4j.Logger;
+ 
+ public class RconClient extends GenericThread {
+@@ -19,10 +21,11 @@ public class RconClient extends GenericThread {
+     private static final int SERVERDATA_RESPONSE_VALUE = 0;
+     private static final int SERVERDATA_AUTH_RESPONSE = 2;
+     private static final int SERVERDATA_AUTH_FAILURE = -1;
++    private static final int AUTHENTICATION_TIMEOUT_MILLIS = 10_000;
+     private boolean authed;
+     private final Socket client;
+     private final byte[] buf = new byte[1460];
+-    private final String rconPassword;
++    private final byte[] rconPassword;
+     // CraftBukkit start
+     private final net.minecraft.server.dedicated.DedicatedServer serverInterface;
+     private final net.minecraft.server.rcon.RconConsoleSource rconConsoleSource;
+@@ -33,13 +36,7 @@ public class RconClient extends GenericThread {
+         this.serverInterface = (net.minecraft.server.dedicated.DedicatedServer) serverInterface; // CraftBukkit
+         this.client = client;
+ 
+-        try {
+-            this.client.setSoTimeout(0);
+-        } catch (Exception var5) {
+-            this.running = false;
+-        }
+-
+-        this.rconPassword = rconPassword;
++        this.rconPassword = rconPassword.getBytes(StandardCharsets.UTF_8);
+         this.rconConsoleSource = new net.minecraft.server.rcon.RconConsoleSource(this.serverInterface, client.getRemoteSocketAddress()); // CraftBukkit
+     }
+ 
+@@ -47,7 +44,15 @@ public class RconClient extends GenericThread {
+     public void run() {
+         try {
+             try {
++                long authenticationDeadline = Util.getMillis() + AUTHENTICATION_TIMEOUT_MILLIS;
+                 while (this.running) {
++                    if (!this.authed) {
++                        long remaining = authenticationDeadline - Util.getMillis();
++                        if (remaining <= 0L) {
++                            return;
++                        }
++                        this.client.setSoTimeout((int) remaining);
++                    }
+                     BufferedInputStream bufferedInputStream = new BufferedInputStream(this.client.getInputStream());
+                     int i = bufferedInputStream.read(this.buf, 0, 1460);
+                     if (10 > i) {
+@@ -83,12 +88,16 @@ public class RconClient extends GenericThread {
+                         case 3:
+                             String string = PktUtils.stringFromByteArray(this.buf, i1, i);
+                             i1 += string.length();
+-                            if (!string.isEmpty() && string.equals(this.rconPassword)) {
++                            if (!string.isEmpty() && MessageDigest.isEqual(this.rconPassword, string.getBytes(StandardCharsets.UTF_8))) {
+                                 this.authed = true;
++                                this.client.setSoTimeout(0);
+                                 this.send(i3, 2, "");
+                                 break;
+                             }
+ 
++                            if (this.authed) {
++                                authenticationDeadline = Util.getMillis() + AUTHENTICATION_TIMEOUT_MILLIS;
++                            }
+                             this.authed = false;
+                             this.sendAuthFailure();
+                             break;
+@@ -139,9 +148,13 @@ public class RconClient extends GenericThread {
+ 
+     @Override
+     public void stop() {
++        this.stopNonBlocking();
++        super.stop();
++    }
++
++    void stopNonBlocking() {
+         this.running = false;
+         this.closeSocket();
+-        super.stop();
+     }
+ 
+     private void closeSocket() {
+diff --git a/net/minecraft/server/rcon/thread/RconThread.java b/net/minecraft/server/rcon/thread/RconThread.java
+index fa0e8920894a0c755475f0ae73991176c86a4cc3..433a00a8a75a8f5fb7c74abbccd81b1cefd8a28f 100644
+--- a/net/minecraft/server/rcon/thread/RconThread.java
++++ b/net/minecraft/server/rcon/thread/RconThread.java
+@@ -1,6 +1,5 @@
+ package net.minecraft.server.rcon.thread;
+ 
+-import com.google.common.collect.Lists;
+ import com.mojang.logging.LogUtils;
+ import java.io.IOException;
+ import java.net.InetAddress;
+@@ -8,6 +7,7 @@ import java.net.ServerSocket;
+ import java.net.Socket;
+ import java.net.SocketTimeoutException;
+ import java.util.List;
++import java.util.concurrent.CopyOnWriteArrayList;
+ import net.minecraft.server.ServerInterface;
+ import net.minecraft.server.dedicated.DedicatedServerProperties;
+ import org.jspecify.annotations.Nullable;
+@@ -15,9 +15,10 @@ import org.slf4j.Logger;
+ 
+ public class RconThread extends GenericThread {
+     private static final Logger LOGGER = LogUtils.getLogger();
++    private static final int MAX_CLIENTS = 32;
+     private final ServerSocket socket;
+     private final String rconPassword;
+-    private final List<RconClient> clients = Lists.newArrayList();
++    private final List<RconClient> clients = new CopyOnWriteArrayList<>();
+     private final ServerInterface serverInterface;
+ 
+     private RconThread(ServerInterface serverInterface, ServerSocket socket, String rconPassword) {
+@@ -37,10 +38,17 @@ public class RconThread extends GenericThread {
+             while (this.running) {
+                 try {
+                     Socket socket = this.socket.accept();
++                    this.clearClients();
++                    if (!this.running || this.clients.size() >= MAX_CLIENTS) {
++                        socket.close();
++                        continue;
++                    }
+                     RconClient rconClient = new RconClient(this.serverInterface, this.rconPassword, socket);
+-                    rconClient.start();
+                     this.clients.add(rconClient);
+-                    this.clearClients();
++                    if (!rconClient.start() || !this.running) {
++                        rconClient.stopNonBlocking();
++                        this.clients.remove(rconClient);
++                    }
+                 } catch (SocketTimeoutException var7) {
+                     this.clearClients();
+                 } catch (IOException var8) {
+@@ -106,8 +114,9 @@ public class RconThread extends GenericThread {
+     // Paper start - don't wait for remote connections
+     public void stopNonBlocking() {
+         this.running = false;
++        this.closeSocket(this.socket);
+         for (RconClient client : this.clients) {
+-            client.running = false;
++            client.stopNonBlocking();
+         }
+     }
+     // Paper end - don't wait for remote connections
