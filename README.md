@@ -15,6 +15,8 @@ Java 24 以降では、JOML が非推奨の `sun.misc.Unsafe` を使うメモリ
 
 更新やロールバックに使ったファイルを特定できるように、リリースタグと JAR の SHA-256 を控えてください。リリースタグからビルドした JAR は、起動ログと `/version` にタグを表示します。配布版の更新は `/version` のリンクから GitHub Releases で確認できます。
 
+`ver/1.21.11` が更新されると、GitHub Actions がそのコミットのビルドとテストを実行します。検証が通ると、配布番号のパッチを 1 つ上げたリリースに Paperclip JAR と SHA-256 を公開します。[リリースワークフロー](.github/workflows/fork-release.yml)
+
 ## バージョンとプラグイン互換性
 
 | 用途 | バージョン |

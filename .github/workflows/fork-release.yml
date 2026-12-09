@@ -1,0 +1,54 @@
+name: Release Paper 1.21.11 fork
+
+on:
+  push:
+    branches: [ver/1.21.11]
+
+permissions: {}
+
+concurrency:
+  group: paper-1.21.11-fork-releases
+  queue: max
+
+jobs:
+  release:
+    if: github.repository == 'BeadiestStar64/Paper' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select a release tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-paper.sh prepare
+
+      - name: Set up Java 21
+        if: steps.release.outputs.tag != ''
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: microsoft
+          java-version: '21'
+          check-latest: true
+          cache: gradle
+
+      - name: Build, test and check the tagged JAR
+        if: steps.release.outputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: bash .github/scripts/release-paper.sh build
+
+      - name: Publish the verified JAR and SHA-256
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: bash .github/scripts/release-paper.sh publish
