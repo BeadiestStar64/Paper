@@ -262,7 +262,10 @@ tasks.jar {
         val build = System.getenv("BUILD_NUMBER") ?: null
         val buildTime = providers.environmentVariable("BUILD_STARTED_AT").map(Instant::parse).orElse(Instant.EPOCH).get()
         val gitHash = git.exec(providers, "rev-parse", "--short=7", "HEAD").get().trim()
-        val implementationVersion = "$mcVersion-${build ?: "DEV"}-$gitHash"
+        val releaseTagPattern = Regex("v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)")
+        val releaseTag = git.exec(providers, "tag", "--points-at", "HEAD", "--sort=-version:refname").get()
+            .lineSequence().firstOrNull(releaseTagPattern::matches)
+        val implementationVersion = "$mcVersion-${releaseTag ?: build ?: "DEV"}-$gitHash"
         val date = git.exec(providers, "show", "-s", "--format=%ci", gitHash).get().trim()
         val gitBranch = git.exec(providers, "rev-parse", "--abbrev-ref", "HEAD").get().trim()
         attributes(
@@ -275,8 +278,9 @@ tasks.jar {
             "Specification-Vendor" to "Paper Team",
             "Brand-Id" to "papermc:paper",
             "Brand-Name" to "Paper",
-            "Build-Number" to (build ?: ""),
+            "Build-Number" to (if (releaseTag == null) build.orEmpty() else ""),
             "Build-Time" to buildTime.toString(),
+            "Fork-Release-Tag" to releaseTag.orEmpty(),
             "Git-Branch" to gitBranch,
             "Git-Commit" to gitHash,
         )
