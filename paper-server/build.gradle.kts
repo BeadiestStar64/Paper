@@ -132,11 +132,14 @@ val patchLegacyCommonsLang by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("legacyCommonsLang/src"))
     inputs.file(patchFile)
     val sourcesDir = destinationDir
+    val sourceFile = sourcesDir.resolve("$legacyCommonsLangClass.java")
     doLast {
+        // The Commons Lang source archive uses CRLF while the repository patch uses LF.
+        sourceFile.writeText(sourceFile.readText().replace("\r\n", "\n"))
         execOperations.exec {
             workingDir(sourcesDir)
             environment("GIT_CEILING_DIRECTORIES", sourcesDir.parent)
-            commandLine("git", "apply", "--no-index", patchFile.absolutePath)
+            commandLine("git", "-c", "core.autocrlf=false", "apply", "--no-index", patchFile.absolutePath)
         }
     }
 }
