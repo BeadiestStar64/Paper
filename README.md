@@ -1,50 +1,34 @@
-Paper [![Paper Build Status](https://img.shields.io/github/actions/workflow/status/PaperMC/Paper/build.yml?branch=main)](https://github.com/PaperMC/Paper/actions)
-[![Discord](https://img.shields.io/discord/289587909051416579.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/papermc)
-[![GitHub Sponsors](https://img.shields.io/github/sponsors/papermc?label=GitHub%20Sponsors)](https://github.com/sponsors/PaperMC)
-[![Open Collective](https://img.shields.io/opencollective/all/papermc?label=OpenCollective%20Sponsors)](https://opencollective.com/papermc)
-===========
+# Paper 1.21.11 セキュリティ修正版
 
-The most widely used, high-performance Minecraft server that aims to fix gameplay and mechanics inconsistencies.
+Minecraft 1.21.11 向けの [PaperMC/Paper](https://github.com/PaperMC/Paper) フォークです。1.21.11 用のプラグイン API を維持しながら、依存ライブラリの更新と、ログイン・コマンド補完・管理 API・RCON のリソース消費を抑える修正を加えています。上流での 1.21.11 のサポート状況は [PaperMC の案内](https://github.com/PaperMC/Paper/issues/14048) を参照してください。
 
+## サーバーへの導入
 
-**Support and Project Discussion:**
-- [Our forums](https://forums.papermc.io/) or [Discord](https://discord.gg/papermc)
+Java 21 のセキュリティ更新済みのビルドが必要です。たとえば、Microsoft OpenJDK 21 では `CVE-2026-114938` を修正した `21.0.13.1` 以降を使用してください。[Microsoft の告知](https://devblogs.microsoft.com/java/java-openjdk-november-2026-critical-patch-update/)
 
-How To (Server Admins)
-------
-Paperclip is a jar file that you can download and run just like a normal jar file.
+1. [GitHub Releases](https://github.com/BeadiestStar64/Paper/releases) で Minecraft 1.21.11 向けの **Paperclip JAR** をダウンロードします。リリースに記載された SHA-256 と一致することを確認してください。公開前は下記の手順でソースからビルドできます。
+2. 既存のサーバーを `stop` で停止し、ワールド、`plugins/`、設定ファイルをバックアップします。
+3. 起動スクリプトが参照する Paper の JAR を差し替えます。たとえば `paper.jar` という名前で運用している場合は、ダウンロードした JAR を同じ名前で配置します。
+4. 今までの Java オプションでサーバーを起動します。起動コマンドの例は `java -jar paper.jar --nogui` です。起動後は、使用しているプラグインの読み込みと主要機能を確認してください。[Paper の更新手順](https://docs.papermc.io/paper/updating/)
 
-Download Paper from our [downloads page](https://papermc.io/downloads/paper).
+更新やロールバックに使ったファイルを特定できるように、リリースタグと JAR の SHA-256 を控えてください。現時点の起動時チェックと `/version` の更新案内は、上流の PaperMC を参照します。このフォークの更新は GitHub Releases で確認してください。
 
-Run the Paperclip jar directly from your server. Just like old times
+## バージョンとプラグイン互換性
 
-* Documentation on using Paper: [docs.papermc.io](https://docs.papermc.io)
-* For a sneak peek at upcoming features, [see here](https://github.com/PaperMC/Paper/projects)
+| 用途 | バージョン |
+| --- | --- |
+| Minecraft とプラグインの `api-version` | `1.21.11` |
+| Paper API の Maven 座標 | `io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT` |
+| このフォークの配布番号 | GitHub Releases の SemVer タグ。初回は `v1.0.0`、互換性を維持した修正は `v1.0.1` のように管理します。 |
 
-How To (Plugin Developers)
-------
-* See our API [here](paper-api)
-* See upcoming, pending, and recently added API [here](https://github.com/orgs/PaperMC/projects/2/views/4)
-* Paper API javadocs here: [papermc.io/javadocs](https://papermc.io/javadocs/)
-#### Repository (for paper-api)
-##### Maven
+Paper API を使うプラグインの依存設定と `plugin.yml` の `api-version` は、公式 Paper 1.21.11 と同じです。NMS、リフレクション、バージョン文字列の判定、サーバー同梱ライブラリに依存するプラグインは、実際の構成で動作を確認してください。[Paper API の設定](https://docs.papermc.io/paper/dev/project-setup/)・[Minecraft の内部 API](https://docs.papermc.io/paper/dev/internals/)
 
-```xml
-<repository>
-    <id>papermc</id>
-    <url>https://repo.papermc.io/repository/maven-public/</url>
-</repository>
-```
+サーバー同梱の MySQL Connector/J は 26.10.0 です。このドライバーを使うプラグインについて、Oracle が案内している接続先の対応範囲は MySQL Server 8.4 以降です。[Connector/J の対応バージョン](https://docs.oracle.com/cd/E17952_01/connector-j-en/connector-j-versions.html)
 
-```xml
-<dependency>
-    <groupId>io.papermc.paper</groupId>
-    <artifactId>paper-api</artifactId>
-    <version>1.21.11-R0.1-SNAPSHOT</version>
-    <scope>provided</scope>
-</dependency>
-```
-##### Gradle
+### プラグイン開発者向け
+
+既存のプラグインのビルドには公式の Paper Maven リポジトリを使えます。Gradle での依存指定は次のとおりです。
+
 ```kotlin
 repositories {
     maven {
@@ -55,46 +39,21 @@ repositories {
 dependencies {
     compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
 }
-
-java {
-    toolchain.languageVersion.set(JavaLanguageVersion.of(21))
-}
 ```
 
-How To (Compiling Jar From Source)
-------
-To compile Paper, you need JDK 21 and an internet connection.
+Maven では同じ座標を `provided` スコープで指定します。配布するプラグイン JAR には Paper API を同梱しません。[Paper のプロジェクト設定](https://docs.papermc.io/paper/dev/project-setup/)
 
-Clone this repo, run `./gradlew applyPatches`, then `./gradlew createMojmapBundlerJar` from your terminal. You can find the compiled jar in the `paper-server/build/libs` directory.
+## ソースからビルド
 
-To get a full list of tasks, run `./gradlew tasks`.
+Git、JDK 21、依存ライブラリの取得に使うインターネット接続が必要です。このリポジトリをクローンし、公開済みの版を再現する場合は該当するリリースタグをチェックアウトしてから実行します。
 
-How To (Pull Request)
-------
-See [Contributing](CONTRIBUTING.md)
+```sh
+./gradlew applyPatches
+./gradlew :paper-api:test :paper-server:test :paper-server:createMojmapPaperclipJar
+```
 
-Old Versions (1.21.3 and below)
-------
-For branches of versions 1.8-1.21.3, please see our [archive repository](https://github.com/PaperMC/Paper-archive).
+Windows の PowerShell では `./gradlew` を `.\gradlew.bat` に置き換えてください。起動用の成果物は `paper-server/build/libs/paper-paperclip-*-mojmap.jar` です。
 
-Support Us
-------
-First of all, thank you for considering helping out, we really appreciate that!
+## ソースコードとライセンス
 
-PaperMC has various recurring expenses, mostly related to infrastructure. Paper uses [Open Collective](https://opencollective.com/) via the [Open Source Collective fiscal host](https://opencollective.com/opensource) to manage expenses. Open Collective allows us to be extremely transparent, so you can always see how your donations are used. You can read more about financially supporting PaperMC [on our website](https://papermc.io/sponsors).
-
-You can find our collective [here](https://opencollective.com/papermc), or you can donate via GitHub Sponsors [here](https://github.com/sponsors/PaperMC), which will also go towards the collective.
-
-Special Thanks To:
--------------
-
-[![YourKit-Logo](https://www.yourkit.com/images/yklogo.png)](https://www.yourkit.com/)
-
-[YourKit](https://www.yourkit.com/), makers of the outstanding java profiler, support open source projects of all kinds with their full featured [Java](https://www.yourkit.com/java/profiler) and [.NET](https://www.yourkit.com/.net/profiler) application profilers. We thank them for granting Paper an OSS license so that we can make our software the best it can be.
-
-[<img src="https://user-images.githubusercontent.com/21148213/121807008-8ffc6700-cc52-11eb-96a7-2f6f260f8fda.png" alt="" width="150">](https://www.jetbrains.com)
-
-[JetBrains](https://www.jetbrains.com/), creators of the IntelliJ IDEA, supports Paper with one of their [Open Source Licenses](https://www.jetbrains.com/opensource/). IntelliJ IDEA is the recommended IDE for working with Paper, and most of the Paper team uses it.
-
-All our sponsors!  
-[![Sponsor Image](https://raw.githubusercontent.com/PaperMC/papermc.io/data/sponsors.png)](https://papermc.io/sponsors)
+ビルドに対応するソースコードは、GitHub Release と同じタグで参照できます。ライセンスと帰属表示は [LICENSE.md](LICENSE.md)、パッチの編集手順は [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。

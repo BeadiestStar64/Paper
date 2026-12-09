@@ -9,6 +9,10 @@ subprojects {
     apply(plugin = "java-library")
     apply(plugin = "maven-publish")
 
+    dependencies.constraints.add("testRuntimeOnly", "org.objenesis:objenesis:3.6") {
+        because("Use the fix for CVE-2026-116486 when Mockito pulls in Objenesis")
+    }
+
     extensions.configure<JavaPluginExtension> {
         toolchain {
             languageVersion = JavaLanguageVersion.of(21)

@@ -12,6 +12,9 @@ plugins {
 }
 
 val paperMavenPublicUrl = "https://repo.papermc.io/repository/maven-public/"
+val log4jVersion = providers.gradleProperty("log4jVersion").get()
+val asmVersion = providers.gradleProperty("asmVersion").get()
+val jlineVersion = "3.30.15"
 
 dependencies {
     mache("io.papermc:mache:1.21.11+build.1")
@@ -55,6 +58,9 @@ tasks.generateDevelopmentBundle {
 abstract class Services {
     @get:Inject
     abstract val archiveOperations: ArchiveOperations
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
 }
 val services = objects.newInstance<Services>()
 
@@ -110,6 +116,62 @@ configurations.named(log4jPlugins.compileClasspathConfigurationName) {
 }
 val alsoShade: Configuration by configurations.creating
 
+// Preserve the Commons Lang 2 API exposed to older plugins with the CVE-2025-48924 backport.
+val legacyCommonsLang = configurations.detachedConfiguration(dependencies.create("commons-lang:commons-lang:2.6"))
+val legacyCommonsLangSources = configurations.detachedConfiguration(dependencies.create("commons-lang:commons-lang:2.6:sources"))
+val legacyCommonsLangPatch = layout.projectDirectory.file("patches/commons-lang/CVE-2025-48924.patch")
+val legacyCommonsLangClass = "org/apache/commons/lang/ClassUtils"
+
+val patchLegacyCommonsLang by tasks.registering(Sync::class) {
+    val archiveOperations = services.archiveOperations
+    val execOperations = services.execOperations
+    val patchFile = legacyCommonsLangPatch.asFile
+    from(legacyCommonsLangSources.elements.map { archiveOperations.zipTree(it.single().asFile) }) {
+        include("$legacyCommonsLangClass.java")
+    }
+    into(layout.buildDirectory.dir("legacyCommonsLang/src"))
+    inputs.file(patchFile)
+    val sourcesDir = destinationDir
+    doLast {
+        execOperations.exec {
+            workingDir(sourcesDir)
+            environment("GIT_CEILING_DIRECTORIES", sourcesDir.parent)
+            commandLine("git", "apply", "--no-index", patchFile.absolutePath)
+        }
+    }
+}
+
+val compileLegacyCommonsLang by tasks.registering(JavaCompile::class) {
+    source(patchLegacyCommonsLang)
+    classpath = legacyCommonsLang
+    destinationDirectory.set(layout.buildDirectory.dir("legacyCommonsLang/classes"))
+}
+
+val patchedLegacyCommonsLang by tasks.registering(Jar::class) {
+    val archiveOperations = services.archiveOperations
+    archiveFileName.set("commons-lang-2.6-patched.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("legacyCommonsLang"))
+    from(legacyCommonsLang.elements.map { archiveOperations.zipTree(it.single().asFile) }) {
+        exclude("$legacyCommonsLangClass.class", "META-INF/MANIFEST.MF")
+    }
+    from(compileLegacyCommonsLang.flatMap { it.destinationDirectory })
+}
+
+val sparkPaper = configurations.detachedConfiguration(dependencies.create("me.lucko:spark-paper:1.10.152"))
+val sparkAsmRemapper = configurations.detachedConfiguration(dependencies.create("org.ow2.asm:asm-commons:$asmVersion"))
+val rewriteSparkAsm by tasks.registering(JavaExec::class) {
+    val script = rootProject.layout.projectDirectory.file("build-data/RewriteSparkAsm.java").asFile
+    val outputJar = layout.buildDirectory.file("spark/spark-paper.jar").get().asFile
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath(sparkAsmRemapper)
+    mainClass.set(script.absolutePath)
+    inputs.file(script)
+    inputs.files(sparkPaper)
+    outputs.file(outputJar)
+    args(sparkPaper.singleFile.absolutePath, outputJar.absolutePath)
+}
+val bundledSpark = files(rewriteSparkAsm)
+
 val runtimeConfiguration by configurations.consumable("runtimeConfiguration") {
     attributes.attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
     extendsFrom(configurations.getByName(sourceSets.main.get().runtimeElementsConfigurationName))
@@ -129,8 +191,9 @@ abstract class MockitoAgentProvider : CommandLineArgumentProvider {
 dependencies {
     implementation(project(":paper-api"))
     implementation("ca.spottedleaf:concurrentutil:0.0.8")
-    implementation("org.jline:jline-terminal-ffm:3.27.1") // use ffm on java 22+
-    implementation("org.jline:jline-terminal-jni:3.27.1") // fall back to jni on java 21
+    implementation("org.jline:jline-reader:$jlineVersion")
+    implementation("org.jline:jline-terminal-ffm:$jlineVersion") // use ffm on java 22+
+    implementation("org.jline:jline-terminal-jni:$jlineVersion") // fall back to jni on java 21
     implementation("net.minecrell:terminalconsoleappender:1.3.0")
     implementation("net.kyori:adventure-text-serializer-ansi")
 
@@ -140,23 +203,26 @@ dependencies {
       all its classes to check if they are plugins.
       Scanning takes about 1-2 seconds so adding this speeds up the server start.
      */
-    implementation("org.apache.logging.log4j:log4j-core:2.24.1")
-    log4jPlugins.annotationProcessorConfigurationName("org.apache.logging.log4j:log4j-core:2.24.1") // Needed to generate meta for our Log4j plugins
+    implementation(platform("org.apache.logging.log4j:log4j-bom:$log4jVersion"))
+    implementation("org.apache.logging.log4j:log4j-core")
+    log4jPlugins.annotationProcessorConfigurationName("org.apache.logging.log4j:log4j-core:$log4jVersion") // Needed to generate meta for our Log4j plugins
     runtimeOnly(log4jPlugins.output)
     alsoShade(log4jPlugins.output)
 
     implementation("com.velocitypowered:velocity-native:3.4.0-SNAPSHOT") {
         isTransitive = false
     }
-    implementation("io.netty:netty-codec-haproxy:4.2.7.Final") // Add support for proxy protocol
-    implementation("org.apache.logging.log4j:log4j-iostreams:2.24.1")
-    implementation("org.ow2.asm:asm-commons:9.9.1")
+    implementation(platform("io.netty:netty-bom:4.2.22.Final"))
+    implementation("io.netty:netty-codec-haproxy") // Add support for proxy protocol
+    implementation("org.apache.logging.log4j:log4j-iostreams")
+    implementation("at.yawk.lz4:lz4-java:1.12.1")
+    implementation("org.ow2.asm:asm-commons:$asmVersion")
     implementation("org.spongepowered:configurate-yaml:4.2.0")
 
     // Deps that were previously in the API but have now been moved here for backwards compat, eventually to be removed
-    runtimeOnly("commons-lang:commons-lang:2.6")
-    runtimeOnly("org.xerial:sqlite-jdbc:3.49.1.0")
-    runtimeOnly("com.mysql:mysql-connector-j:9.2.0")
+    alsoShade(files(patchedLegacyCommonsLang))
+    runtimeOnly("org.xerial:sqlite-jdbc:3.54.1.0")
+    runtimeOnly("com.mysql:mysql-connector-j:26.10.0")
     runtimeOnly("com.lmax:disruptor:3.4.4")
     implementation("com.googlecode.json-simple:json-simple:1.1.1") { // change to runtimeOnly once Timings is removed
         isTransitive = false // includes junit
@@ -164,12 +230,13 @@ dependencies {
 
     testImplementation("io.github.classgraph:classgraph:4.8.179") // For mob goal test
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testRuntimeOnly(files(patchedLegacyCommonsLang))
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
     testImplementation("org.junit.platform:junit-platform-suite-engine:1.12.2")
     testImplementation("org.hamcrest:hamcrest:2.2")
     testImplementation("org.mockito:mockito-core:5.14.1")
     mockitoAgent("org.mockito:mockito-core:5.14.1") { isTransitive = false } // Configure mockito agent that is needed in newer java versions
-    testImplementation("org.ow2.asm:asm-tree:9.9.1")
+    testImplementation("org.ow2.asm:asm-tree:$asmVersion")
     testImplementation("org.junit-pioneer:junit-pioneer:2.2.0") // CartesianTest
 
     implementation("net.neoforged:srgutils:1.0.9") // Mappings handling
@@ -183,7 +250,9 @@ dependencies {
 
     // Spark
     implementation("me.lucko:spark-api:0.1-20240720.200737-2")
-    implementation("me.lucko:spark-paper:1.10.152")
+    compileOnly(bundledSpark)
+    testRuntimeOnly(bundledSpark)
+    alsoShade(bundledSpark)
 }
 
 tasks.jar {
@@ -333,6 +402,8 @@ tasks.registerRunTask("runReobfServer") {
 tasks.registerRunTask("runDevServer") {
     description = "Spin up a test server without assembling a jar"
     classpath(sourceSets.main.map { it.runtimeClasspath })
+    classpath(patchedLegacyCommonsLang)
+    classpath(bundledSpark)
 }
 
 tasks.registerRunTask("runBundler") {
