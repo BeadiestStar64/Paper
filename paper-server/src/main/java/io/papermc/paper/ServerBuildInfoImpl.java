@@ -21,7 +21,8 @@ public record ServerBuildInfoImpl(
     OptionalInt buildNumber,
     Instant buildTime,
     Optional<String> gitBranch,
-    Optional<String> gitCommit
+    Optional<String> gitCommit,
+    Optional<String> releaseTag
 ) implements ServerBuildInfo {
     private static final String ATTRIBUTE_BRAND_ID = "Brand-Id";
     private static final String ATTRIBUTE_BRAND_NAME = "Brand-Name";
@@ -29,6 +30,7 @@ public record ServerBuildInfoImpl(
     private static final String ATTRIBUTE_BUILD_NUMBER = "Build-Number";
     private static final String ATTRIBUTE_GIT_BRANCH = "Git-Branch";
     private static final String ATTRIBUTE_GIT_COMMIT = "Git-Commit";
+    private static final String ATTRIBUTE_RELEASE_TAG = "Fork-Release-Tag";
 
     private static final String BRAND_PAPER_NAME = "Paper";
 
@@ -55,7 +57,8 @@ public record ServerBuildInfoImpl(
                 .map(Instant::parse)
                 .orElse(Main.BOOT_TIME),
             getManifestAttribute(manifest, ATTRIBUTE_GIT_BRANCH),
-            getManifestAttribute(manifest, ATTRIBUTE_GIT_COMMIT)
+            getManifestAttribute(manifest, ATTRIBUTE_GIT_COMMIT),
+            getManifestAttribute(manifest, ATTRIBUTE_RELEASE_TAG)
         );
     }
 
@@ -69,17 +72,20 @@ public record ServerBuildInfoImpl(
         final StringBuilder sb = new StringBuilder();
         sb.append(this.minecraftVersionId);
         sb.append('-');
-        if (this.buildNumber.isPresent()) {
+        if (this.releaseTag.isPresent()) {
+            sb.append(this.releaseTag.get());
+        } else if (this.buildNumber.isPresent()) {
             sb.append(this.buildNumber.getAsInt());
         } else {
             sb.append(BUILD_DEV);
         }
-        final boolean hasGitBranch = this.gitBranch.isPresent();
+        final boolean showGitBranch = this.releaseTag.isEmpty()
+            && this.gitBranch.isPresent() && representation == StringRepresentation.VERSION_FULL;
         final boolean hasGitCommit = this.gitCommit.isPresent();
-        if (hasGitBranch || hasGitCommit) {
+        if (showGitBranch || hasGitCommit) {
             sb.append('-');
         }
-        if (hasGitBranch && representation == StringRepresentation.VERSION_FULL) {
+        if (showGitBranch) {
             sb.append(this.gitBranch.get());
             if (hasGitCommit) {
                 sb.append('@');
